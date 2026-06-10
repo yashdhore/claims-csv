@@ -29,11 +29,13 @@ def _write_csv(name: str, rows: List[Dict[str, Any]]) -> None:
     if not rows:
         return
     path = _csv_path(name)
-    fieldnames = list(rows[0].keys())
+    # Union of all keys across all rows so no field is missing
+    fieldnames = list(dict.fromkeys(k for row in rows for k in row.keys()))
     with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
 class CsvContainer:
