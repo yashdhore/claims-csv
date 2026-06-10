@@ -1,161 +1,114 @@
 """
-Cosmos Store Module for Insurance Claims Processing System
+CSV Store - drop-in replacement for CosmosStore using local CSV files.
 
-This module provides a clean interface to interact with Azure Cosmos DB
-for managing insurance claims data. It uses the azure.cosmos library to
-connect to the database and perform CRUD operations on various containers.
-
-Environment Variables Required:
-- COSMOS_ENDPOINT: The endpoint URL for the Cosmos DB account
-- COSMOS_KEY: The primary key for authentication
-- COSMOS_DATABASE: The database name (should be 'claimsdb')
-
-Containers in the database:
-- claims: Stores claim documents (partition key: /claim_id)
-- agent_events: Stores agent event logs (partition key: /claim_id)
-- policies: Stores policy information (partition key: /policy_id)
-- adjusters: Stores adjuster information (partition key: /adjuster_id)
-- payments: Stores payment records (partition key: /claim_id)
-- tasks: Stores task information (partition key: /claim_id)
-- documents: Stores document metadata (partition key: /claim_id)
-- claim_notes: Stores claim notes (partition key: /claim_id)
+Same interface as the Cosmos DB version so all agents work unchanged.
 """
 
 import os
-from dotenv import load_dotenv
-from azure.cosmos import CosmosClient, exceptions
+import csv
+import re
+from pathlib import Path
 from typing import Dict, List, Any, Optional
 
-# Load environment variables from .env automatically when this module is imported.
-load_dotenv()
+DATA_DIR = Path(__file__).parent.parent.parent / "data"
+
+
+def _csv_path(name: str) -> Path:
+    return DATA_DIR / f"{name}.csv"
+
+
+def _read_csv(name: str) -> List[Dict[str, Any]]:
+    path = _csv_path(name)
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_csv(name: str, rows: List[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    path = _csv_path(name)
+    fieldnames = list(rows[0].keys())
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class CsvContainer:
+    """Mimics a Cosmos DB container backed by a CSV file."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def query_items(self, query: str = "", parameters: List[Dict] = None,
+                    enable_cross_partition_query: bool = True) -> List[Dict]:
+        rows = _read_csv(self.name)
+        if not parameters:
+            return rows
+        match = re.search(r"c\.(\w+)\s*=\s*@(\w+)", query)
+        if not match:
+            return rows
+        field, param_name = match.group(1), match.group(2)
+        value = next((p["value"] for p in parameters if p["name"] == f"@{param_name}"), None)
+        if value is None:
+            return rows
+        return [r for r in rows if r.get(field) == str(value)]
+
+    def upsert_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        rows = _read_csv(self.name)
+        # Detect the id field
+        for candidate in ("claim_id", "policy_id", "adjuster_id", "event_id", "payment_id", "task_id", "document_id", "note_id", "id"):
+            if candidate in item:
+                id_field = candidate
+                break
+        else:
+            id_field = "id"
+        item_id = str(item.get(id_field, ""))
+        flat = {k: str(v) for k, v in item.items()}
+        updated = False
+        for i, row in enumerate(rows):
+            if row.get(id_field) == item_id:
+                rows[i] = {**row, **flat}
+                updated = True
+                break
+        if not updated:
+            if rows:
+                template = {k: "" for k in rows[0].keys()}
+                flat = {**template, **flat}
+            rows.append(flat)
+        _write_csv(self.name, rows)
+        return flat
 
 
 class CosmosStore:
-    """
-    A class to handle interactions with Azure Cosmos DB for the claims system.
-    """
+    """CSV-backed store with the same public interface as the Cosmos DB version."""
 
-    def __init__(self):
-        """
-        Initialize the Cosmos DB client using environment variables.
-        """
-        self.endpoint = os.getenv('COSMOS_ENDPOINT')
-        self.key = os.getenv('COSMOS_KEY')
-        self.database_name = os.getenv('COSMOS_DATABASE', 'claimsdb')
-
-        if not all([self.endpoint, self.key]):
-            raise ValueError("COSMOS_ENDPOINT and COSMOS_KEY environment variables must be set")
-
-        self.client = CosmosClient(self.endpoint, self.key)
-        self.database = self.client.get_database_client(self.database_name)
-
-    def get_container(self, container_name: str):
-        """
-        Get a container client for the specified container.
-
-        Args:
-            container_name (str): Name of the container
-
-        Returns:
-            ContainerProxy: The container client
-        """
-        return self.database.get_container_client(container_name)
+    def get_container(self, container_name: str) -> CsvContainer:
+        return CsvContainer(container_name)
 
     def get_claim(self, claim_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Retrieve a specific claim by its ID.
-
-        Args:
-            claim_id (str): The unique identifier of the claim
-
-        Returns:
-            dict or None: The claim document if found, None otherwise
-        """
-        try:
-            container = self.get_container('claims')
-            query = "SELECT * FROM c WHERE c.id = @claim_id"
-            parameters = [{"name": "@claim_id", "value": claim_id}]
-            items = list(container.query_items(
-                query=query,
-                parameters=parameters,
-                enable_cross_partition_query=True
-            ))
-            return items[0] if items else None
-        except exceptions.CosmosHttpResponseError:
-            return None
+        for row in _read_csv("claims"):
+            if row.get("claim_id") == claim_id or row.get("id") == claim_id:
+                return row
+        return None
 
     def get_all_claims(self) -> List[Dict[str, Any]]:
-        """
-        Retrieve all claims from the database.
-
-        Returns:
-            list: List of all claim documents
-        """
-        container = self.get_container('claims')
-        query = "SELECT * FROM c"
-        return list(container.query_items(
-            query=query,
-            enable_cross_partition_query=True
-        ))
+        return _read_csv("claims")
 
     def insert_claim(self, claim_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Insert a new claim or update an existing one.
-
-        Args:
-            claim_data (dict): The claim data to insert/update
-
-        Returns:
-            dict: The inserted/updated claim document
-        """
-        container = self.get_container('claims')
-        return container.upsert_item(claim_data)
+        return self.get_container("claims").upsert_item(claim_data)
 
     def update_claim(self, claim_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Update an existing claim. This is an alias for insert_claim since
-        Cosmos DB upsert handles both insert and update operations.
-
-        Args:
-            claim_data (dict): The claim data to update
-
-        Returns:
-            dict: The updated claim document
-        """
         return self.insert_claim(claim_data)
 
     def insert_agent_event(self, event_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Insert a new agent event.
-
-        Args:
-            event_data (dict): The event data to insert
-
-        Returns:
-            dict: The inserted event document
-        """
-        container = self.get_container('agent_events')
-        return container.upsert_item(event_data)
+        return self.get_container("agent_events").upsert_item(event_data)
 
     def get_agent_events(self, claim_id: str) -> List[Dict[str, Any]]:
-        """
-        Retrieve all agent events for a specific claim.
-
-        Args:
-            claim_id (str): The claim ID to filter events
-
-        Returns:
-            list: List of agent event documents for the claim
-        """
-        container = self.get_container('agent_events')
-        query = "SELECT * FROM c WHERE c.claim_id = @claim_id"
-        parameters = [{"name": "@claim_id", "value": claim_id}]
-        return list(container.query_items(
-            query=query,
-            parameters=parameters,
-            enable_cross_partition_query=True
-        ))
+        return [r for r in _read_csv("agent_events") if r.get("claim_id") == claim_id]
 
 
-# Global instance for easy access
+# Same name so all agents import without any changes
 cosmos_store = CosmosStore()
